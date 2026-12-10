@@ -178,6 +178,7 @@ detect_root_chain() {
   "kpimg_size": $KPIMG_SIZE,
   "kernel_cmdline_hint": "$SAFE_HINT",
   "original_sha256": "$SAFE_SHA",
+  "backup_sha256": "null",
   "backup_verified": false
 }
 EOF
@@ -234,9 +235,9 @@ latest_manifest() {
 # to the final manifest after magiskboot validates the backup.
 # ============================================================
 mkdir -p "$BACKUP_DIR"
-TMP_DATE=$(date +%y%m%d%H%M)
-TMP_BACKUP="$BACKUP_DIR/boot_backup_${TMP_DATE}.img"
-TMP_MANIFEST="$BACKUP_DIR/boot_backup_${TMP_DATE}.json"
+TMP_DATE=$(date +%y%m%d%H%M%S)
+TMP_BACKUP="$BACKUP_DIR/boot_backup_${TMP_DATE}_$$.img"
+TMP_MANIFEST="$BACKUP_DIR/boot_backup_${TMP_DATE}_$$.json"
 
 echo "- Detecting root chain (Kp / Magisk / KSU / APatch)…"
 detect_root_chain "$BOOTIMAGE" "$TMP_MANIFEST"
@@ -290,8 +291,16 @@ fi
 
 if [ "$SHOULD_BACKUP" -eq 1 ]; then
     echo "- Backing boot.img"
-    cp "$BOOTIMAGE" "ori.img" >/dev/null 2>&1
-    cp "$BOOTIMAGE" "$TMP_BACKUP"
+    if ! cp "$BOOTIMAGE" "ori.img" >/dev/null 2>&1        || ! cp "$BOOTIMAGE" "$TMP_BACKUP"; then
+        >&2 echo "! Failed to create boot backup — refusing to patch."
+        rm -f "$TMP_BACKUP" "$TMP_MANIFEST" ori.img
+        exit 1
+    fi
+    if [ ! -s "$TMP_BACKUP" ]; then
+        >&2 echo "! Captured boot backup is empty — refusing to patch."
+        rm -f "$TMP_BACKUP" "$TMP_MANIFEST" ori.img
+        exit 1
+    fi
     echo "- Boot backup saved to $TMP_BACKUP"
 
     # ============================================================
@@ -318,7 +327,13 @@ if [ "$SHOULD_BACKUP" -eq 1 ]; then
     # re-running detect_root_chain() (which would re-evaluate the
     # now-flashed state and yield a different kp_state).
     # ============================================================
-    sed 's/"backup_verified"[[:space:]]*:[[:space:]]*false/"backup_verified": true/' "$TMP_MANIFEST" > "$TMP_MANIFEST.final"
+    BACKUP_SHA=$(image_stream_sha256 "$TMP_BACKUP")
+    if ! printf '%s' "$BACKUP_SHA" | grep -Eq '^[0-9a-f]{64}$'; then
+        >&2 echo "! Could not calculate backup SHA256 — refusing to patch."
+        rm -f "$TMP_BACKUP" "$TMP_MANIFEST" "$TMP_MANIFEST.final"
+        exit 1
+    fi
+    sed         -e 's/"backup_verified"[[:space:]]*:[[:space:]]*false/"backup_verified": true/'         -e "s/"backup_sha256"[[:space:]]*:[[:space:]]*"null"/"backup_sha256": "$BACKUP_SHA"/"         "$TMP_MANIFEST" > "$TMP_MANIFEST.final"
     mv "$TMP_MANIFEST.final" "$TMP_MANIFEST"
     echo "- Manifest finalized: $TMP_MANIFEST"
 else
@@ -369,8 +384,8 @@ for arg in "$@"; do
                 kpm_name=$(kptools -l -M "$kpm_file" 2>/dev/null | grep "^name=" | cut -d= -f2)
                 echo "  ✓ Valid: ${kpm_name:-$kpm_file}"
             else
-                # kptools -l might not work for all formats, just warn
-                echo "  ⚠ Cannot verify with kptools: $kpm_file (proceeding)"
+                echo "! Cannot verify embedded KPM with kptools: $kpm_file"
+                validate_failed=1
             fi
             ;;
     esac
@@ -393,6 +408,8 @@ set +x
 
 if [ $patch_rc -ne 0 ]; then
   >&2 echo "! Patch kernel error: $patch_rc"
+  rm -f kernel
+  mv kernel.ori kernel 2>/dev/null || true
   exit 1
 fi
 
@@ -402,24 +419,37 @@ if ! magiskboot repack "$BOOTIMAGE" >/dev/null 2>&1; then
   exit 1
 fi
 
-if [ "$FLASH_TO_DEVICE" = "true" ]; then
-  # flash
-  if [ -b "$BOOTIMAGE" ] || [ -c "$BOOTIMAGE" ]; then
-    if [ -f "new-boot.img" ]; then
-      echo "- Flashing new boot image"
-      flash_image new-boot.img "$BOOTIMAGE"
-      if [ $? -ne 0 ]; then
-        >&2 echo "! Flash error"
-        save_image_to_storage "new-boot.img"
-        exit 1
-      fi
-    else
-      >&2 echo "! new-boot.img missing — refusing to flash"
-      exit 1
-    fi
-  fi
+if [ ! -s "new-boot.img" ]; then
+  >&2 echo "! Repack produced no non-empty new-boot.img"
+  exit 1
+fi
+echo "- Validating patched boot image with magiskboot unpack…"
+PATCH_VALIDATE_TMP=$(mktemp -d)
+if ! (cd "$PATCH_VALIDATE_TMP" && magiskboot unpack "$OLDPWD/new-boot.img" >/dev/null 2>&1); then
+  >&2 echo "! Patched boot image validation failed — refusing to flash."
+  rm -rf "$PATCH_VALIDATE_TMP"
+  save_image_to_storage "new-boot.img"
+  exit 1
+fi
+rm -rf "$PATCH_VALIDATE_TMP"
+PATCHED_SHA=$(image_stream_sha256 "new-boot.img")
+echo "- Patched image SHA256: $PATCHED_SHA"
 
-  echo "- Successfully Flashed!"
+if [ "$FLASH_TO_DEVICE" = "true" ]; then
+  if [ ! -b "$BOOTIMAGE" ] && [ ! -c "$BOOTIMAGE" ]; then
+    >&2 echo "! Flash requested but target is not a block or character device: $BOOTIMAGE"
+    save_image_to_storage "new-boot.img"
+    exit 1
+  fi
+  echo "- Flashing new boot image"
+  flash_image new-boot.img "$BOOTIMAGE"
+  flash_rc=$?
+  if [ "$flash_rc" -ne 0 ]; then
+    >&2 echo "! Flash or readback verification error: $flash_rc"
+    save_image_to_storage "new-boot.img"
+    exit 1
+  fi
+  echo "- Successfully Flashed and Verified!"
 else
   save_image_to_storage "new-boot.img"
   echo "- Successfully Patched!"

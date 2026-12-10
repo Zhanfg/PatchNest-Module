@@ -308,51 +308,107 @@ find_boot_image() {
   [ -z $BOOTIMAGE ] || echo "BOOTIMAGE=$BOOTIMAGE"
 }
 
+image_stream_size() {
+  case "$1" in
+    *.gz) gzip -dc "$1" 2>/dev/null | wc -c | tr -d ' ' ;;
+    *) stat -c '%s' "$1" 2>/dev/null ;;
+  esac
+}
+
+image_stream_sha256() {
+  command -v sha256sum >/dev/null 2>&1 || return 1
+  case "$1" in
+    *.gz) gzip -dc "$1" 2>/dev/null | sha256sum | awk '{print $1}' ;;
+    *) sha256sum "$1" 2>/dev/null | awk '{print $1}' ;;
+  esac
+}
+
+verify_block_image_prefix() {
+  local _source="$1"
+  local _target="$2"
+  local _size="$3"
+  local _bs="$4"
+  local _blocks _expected _actual
+
+  command -v head >/dev/null 2>&1 || return 1
+  command -v sha256sum >/dev/null 2>&1 || return 1
+  [ "$_size" -gt 0 ] 2>/dev/null || return 1
+  [ "$_bs" -gt 0 ] 2>/dev/null || _bs=4096
+
+  _blocks=$(((_size + _bs - 1) / _bs))
+  _expected=$(image_stream_sha256 "$_source") || return 1
+  [ -n "$_expected" ] || return 1
+  _actual=$(dd if="$_target" bs="$_bs" count="$_blocks" iflag=fullblock 2>/dev/null \
+    | head -c "$_size" \
+    | sha256sum \
+    | awk '{print $1}')
+  [ -n "$_actual" ] || return 1
+  [ "$_actual" = "$_expected" ]
+}
+
 flash_image() {
-  # P0-2 security fix: previously this function built a shell command string
-  # by embedding $1 (the source file path) inside single-quotes and then ran
-  # it through `eval`, which allowed single-quote escape sequences in the
-  # path to execute arbitrary shell commands as root. We now branch into
-  # plain command pipelines — no eval, no string interpolation.
-  #
-  # P0-7 error-propagation fix: every prior revision ended with an
-  # unconditional `return 0`, which made the caller's `$? -ne 0` check
-  # (boot_patch.sh:391) dead code. Flashing a corrupt image would
-  # succeed silently and brick the device. Capture each pipeline's
-  # exit status and propagate the worst one.
+  local _source="$1"
+  local _target="$2"
   local _rc=0
-  if [ -b "$2" ]; then {
-      local img_sz=$(stat -c '%s' "$1")
-      local blk_sz=$(blockdev --getsize64 "$2")
-      local blk_bs=$(blockdev --getbsz "$2")
-      [ "$img_sz" -gt "$blk_sz" ] && return 1
-      blockdev --setrw "$2"
-      local blk_ro=$(blockdev --getro "$2")
-      [ "$blk_ro" -eq 1 ] && return 2
-      case "$1" in
-        *.gz) gzip -d < "$1" 2>/dev/null | dd of="$2" bs="$blk_bs" iflag=fullblock conv=notrunc,fsync 2>/dev/null;;
-        *)    cat "$1"                   | dd of="$2" bs="$blk_bs" iflag=fullblock conv=notrunc,fsync 2>/dev/null;;
-      esac
-      _rc=$?
-      sync
-  } elif [ -c "$2" ]; then {
-      flash_eraseall "$2" >&2
-      local _nand_rc=0
-      case "$1" in
-        *.gz) gzip -d < "$1" 2>/dev/null | nandwrite -p "$2" - >&2;;
-        *)    cat "$1"                   | nandwrite -p "$2" - >&2;;
-      esac
-      _nand_rc=$?
-      [ "$_nand_rc" -ne 0 ] && _rc=$_nand_rc
-  } else {
-      echo "- Not block or char device, storing image"
-      case "$1" in
-        *.gz) gzip -d < "$1" > "$2" 2>/dev/null;;
-        *)    cat    "$1"    > "$2" 2>/dev/null;;
-      esac
-      _rc=$?
-  } fi
-  return "$_rc"
+  local _img_sz _blk_sz _blk_bs _blk_ro
+
+  [ -s "$_source" ] || {
+    echo "! Flash source missing or empty: $_source" >&2
+    return 3
+  }
+  [ -e "$_target" ] || {
+    echo "! Flash target does not exist: $_target" >&2
+    return 4
+  }
+
+  _img_sz=$(image_stream_size "$_source")
+  [ "$_img_sz" -gt 0 ] 2>/dev/null || {
+    echo "! Cannot determine non-zero source size: $_source" >&2
+    return 3
+  }
+
+  if [ -b "$_target" ]; then
+    _blk_sz=$(blockdev --getsize64 "$_target" 2>/dev/null)
+    _blk_bs=$(blockdev --getbsz "$_target" 2>/dev/null)
+    [ "$_blk_sz" -gt 0 ] 2>/dev/null || return 4
+    [ "$_blk_bs" -gt 0 ] 2>/dev/null || _blk_bs=4096
+    [ "$_img_sz" -le "$_blk_sz" ] || return 1
+    blockdev --setrw "$_target" >/dev/null 2>&1 || return 2
+    _blk_ro=$(blockdev --getro "$_target" 2>/dev/null)
+    [ "$_blk_ro" = "0" ] || return 2
+
+    case "$_source" in
+      *.gz) gzip -dc "$_source" 2>/dev/null \
+        | dd of="$_target" bs="$_blk_bs" iflag=fullblock conv=notrunc,fsync 2>/dev/null ;;
+      *) cat "$_source" \
+        | dd of="$_target" bs="$_blk_bs" iflag=fullblock conv=notrunc,fsync 2>/dev/null ;;
+    esac
+    _rc=$?
+    sync
+    [ "$_rc" -eq 0 ] || return 5
+
+    if ! verify_block_image_prefix "$_source" "$_target" "$_img_sz" "$_blk_bs"; then
+      echo "! Flash readback verification failed: $_target" >&2
+      return 6
+    fi
+  elif [ -c "$_target" ]; then
+    flash_eraseall "$_target" >&2 || return 5
+    case "$_source" in
+      *.gz) gzip -dc "$_source" 2>/dev/null | nandwrite -p "$_target" - >&2 ;;
+      *) cat "$_source" | nandwrite -p "$_target" - >&2 ;;
+    esac
+    _rc=$?
+    [ "$_rc" -eq 0 ] || return 5
+  else
+    echo "- Not block or char device, storing image"
+    case "$_source" in
+      *.gz) gzip -dc "$_source" > "$_target" 2>/dev/null ;;
+      *) cat "$_source" > "$_target" 2>/dev/null ;;
+    esac
+    _rc=$?
+    [ "$_rc" -eq 0 ] && [ -s "$_target" ] || return 5
+  fi
+  return 0
 }
 
 save_image_to_storage() {
